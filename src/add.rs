@@ -513,13 +513,15 @@ fn clone_clean_file(
     umask: u32,
 ) -> io::Result<bool> {
     match fsclone::clone_at(&candidate.source, directory, name) {
-        Ok((_, file)) => match fsclone::normalize_clean_file(&file, candidate.executable, umask) {
-            Ok(()) => Ok(true),
-            Err(_) => {
-                directory.unlink(name)?;
-                Ok(false)
+        Ok(cloned) => {
+            match fsclone::normalize_clean_file(&cloned.file, candidate.executable, umask) {
+                Ok(()) => Ok(true),
+                Err(_) => {
+                    directory.unlink(name)?;
+                    Ok(false)
+                }
             }
-        },
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
         Err(_) => Ok(false),
     }

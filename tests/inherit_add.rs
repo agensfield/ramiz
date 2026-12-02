@@ -328,6 +328,13 @@ fn tracked_symlink_lands_before_read_only_directory_metadata_is_finalized() {
         )
         .unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+    let file = repo.join("target");
+    let file_time = expected_time + std::time::Duration::from_nanos(432_123_000);
+    fs::File::open(&file)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(file_time))
+        .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o4640)).unwrap();
     let donor_metadata = fs::metadata(&directory).unwrap();
 
     let destination = fixture.0.join("worktree");
@@ -355,6 +362,9 @@ fn tracked_symlink_lands_before_read_only_directory_metadata_is_finalized() {
         (inherited.mtime(), inherited.mtime_nsec()),
         (donor_metadata.mtime(), donor_metadata.mtime_nsec())
     );
+    let cloned = fs::metadata(destination.join("target")).unwrap();
+    assert_eq!(cloned.permissions().mode() & 0o7777, 0o640);
+    assert_eq!(cloned.modified().unwrap(), file_time);
     assert_eq!(
         fs::read_link(destination.join("dir/link")).unwrap(),
         Path::new("../target")

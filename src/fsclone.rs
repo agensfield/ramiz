@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
     os::{
         fd::AsRawFd,
@@ -60,7 +60,7 @@ pub fn probe(directory: &Path) -> Result<Backend, String> {
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         )?;
         file.write_all(b"ramiz-cow-probe")?;
-        clone_open(&file, &probe, OsStr::new("target")).map(|(backend, _)| backend)
+        clone_open(&file, &probe, OsStr::new("target")).map(|cloned| cloned.backend)
     })();
     parent
         .remove_owned_directory(name, &probe, false)
@@ -79,11 +79,17 @@ pub fn open_source(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn clone_at(source: &Path, target: &Directory, name: &OsStr) -> io::Result<(Backend, File)> {
+pub struct ClonedFile {
+    backend: Backend,
+    pub file: File,
+    pub metadata: Option<Metadata>,
+}
+
+pub fn clone_at(source: &Path, target: &Directory, name: &OsStr) -> io::Result<ClonedFile> {
     clone_open(&open_source(source)?, target, name)
 }
 
-fn clone_open(source: &File, target: &Directory, name: &OsStr) -> io::Result<(Backend, File)> {
+fn clone_open(source: &File, target: &Directory, name: &OsStr) -> io::Result<ClonedFile> {
     #[cfg(target_os = "macos")]
     {
         let leaf = directory::leaf(name)?;
@@ -104,7 +110,11 @@ fn clone_open(source: &File, target: &Directory, name: &OsStr) -> io::Result<(Ba
                 "cloned file was replaced before normalization",
             ));
         }
-        Ok((Backend::Apfs, file))
+        Ok(ClonedFile {
+            backend: Backend::Apfs,
+            file,
+            metadata: Some(metadata),
+        })
     }
     #[cfg(target_os = "linux")]
     {
@@ -117,7 +127,11 @@ fn clone_open(source: &File, target: &Directory, name: &OsStr) -> io::Result<(Ba
             target.unlink(name)?;
             return Err(error);
         }
-        Ok((Backend::LinuxReflink, file))
+        Ok(ClonedFile {
+            backend: Backend::LinuxReflink,
+            file,
+            metadata: None,
+        })
     }
 }
 

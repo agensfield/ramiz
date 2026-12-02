@@ -255,10 +255,10 @@ fn inherit_regular(
         report.hardlinks += 1;
         return Ok(());
     }
-    let file = match fsclone::clone_at(source, directory, name) {
-        Ok((_, file)) => {
+    match fsclone::clone_at(source, directory, name) {
+        Ok(cloned) => {
+            preserve_metadata(&cloned.file, metadata, cloned.metadata.as_ref())?;
             report.cow_files += 1;
-            file
         }
         Err(error) if allow_copy => {
             let mut output = directory
@@ -270,14 +270,14 @@ fn inherit_regular(
                 "physical copy {}: sparse layout and extended metadata may differ",
                 relative.display()
             ));
-            output
+            preserve_metadata(&output, metadata, None)?;
         }
         Err(error) => return Err(error),
-    };
+    }
     if metadata.nlink() > 1 {
         hardlinks.insert(identity, relative.to_path_buf());
     }
-    preserve_metadata(&file, metadata)
+    Ok(())
 }
 
 fn covered_by_target_symlink(path: &Path, links: &BTreeSet<PathBuf>) -> bool {
@@ -301,15 +301,39 @@ pub fn finalize_directories(
             let directory = destination
                 .descendant(relative, false)
                 .map_err(|e| e.to_string())?;
-            preserve_metadata(directory.file(), &metadata).map_err(|e| e.to_string())?;
+            preserve_metadata(directory.file(), &metadata, None).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-fn preserve_metadata(target: &File, metadata: &Metadata) -> io::Result<()> {
-    target.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o1777))?;
-    let times = timestamps(metadata);
+fn preserve_metadata(
+    target: &File,
+    source: &Metadata,
+    cloned: Option<&Metadata>,
+) -> io::Result<()> {
+    let mode = source.mode() & 0o1777;
+    if cloned.is_none_or(|current| current.mode() & 0o7777 != mode) {
+        target.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    // APFS copies both timestamps. The metadata used to validate the opened
+    // clone also tells us whether it needs a write.
+    if cloned.is_some_and(|current| {
+        (
+            current.atime(),
+            current.atime_nsec(),
+            current.mtime(),
+            current.mtime_nsec(),
+        ) == (
+            source.atime(),
+            source.atime_nsec(),
+            source.mtime(),
+            source.mtime_nsec(),
+        )
+    }) {
+        return Ok(());
+    }
+    let times = timestamps(source);
     // SAFETY: the descriptor and two-element timestamp array are live.
     crate::directory::syscall(unsafe {
         libc::futimens(std::os::fd::AsRawFd::as_raw_fd(target), times.as_ptr())
