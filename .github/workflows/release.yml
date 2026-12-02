@@ -389,7 +389,7 @@ jobs:
           test "$(ramiz --version)" = "ramiz $RELEASE_VERSION"
           test "$(git-ramiz --version)" = "ramiz $RELEASE_VERSION"
           test "$(git ramiz --version)" = "ramiz $RELEASE_VERSION"
-      - name: Recognize an actual public v1.0.0 cargo-binstall installation
+      - name: Recognize the previous public cargo-binstall installation
         run: cargo test --locked --test update_acceptance binstall_release_recognizes_the_actual_previous_public_installation -- --ignored --exact --nocapture
 
   cargo-update:
