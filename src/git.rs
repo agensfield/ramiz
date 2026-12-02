@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs::File,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
-use crate::cancellation;
+use crate::{cancellation, worktree::Worktree};
+use std::os::unix::process::CommandExt;
 
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -47,9 +47,32 @@ impl std::fmt::Display for GitFailure {
     }
 }
 
-pub fn checked(cwd: &Path, operation: &'static str, args: &[&OsStr]) -> Result<Output, GitFailure> {
-    let output = command(cwd, args)
-        .output()
+#[derive(Clone, Copy)]
+pub enum Location<'a> {
+    Discover(&'a Path),
+    Registered(&'a Worktree),
+    Hook(&'a Worktree),
+}
+
+impl<'a> From<&'a Path> for Location<'a> {
+    fn from(path: &'a Path) -> Self {
+        Self::Discover(path)
+    }
+}
+
+impl<'a> From<&'a PathBuf> for Location<'a> {
+    fn from(path: &'a PathBuf) -> Self {
+        Self::Discover(path)
+    }
+}
+
+pub fn checked<'a>(
+    cwd: impl Into<Location<'a>>,
+    operation: &'static str,
+    args: &[&OsStr],
+) -> Result<Output, GitFailure> {
+    let output = command(cwd.into(), args)
+        .and_then(|mut process| process.output())
         .map_err(|error| synthetic_failure(operation, error))?;
     if output.status.success() {
         Ok(output)
@@ -58,13 +81,14 @@ pub fn checked(cwd: &Path, operation: &'static str, args: &[&OsStr]) -> Result<O
     }
 }
 
-pub fn checked_with_input(
-    cwd: &Path,
+pub fn checked_with_input<'a>(
+    cwd: impl Into<Location<'a>>,
     operation: &'static str,
     args: &[&OsStr],
     input: &[u8],
 ) -> Result<Output, GitFailure> {
-    let mut child = command(cwd, args)
+    let mut child = command(cwd.into(), args)
+        .map_err(|error| synthetic_failure(operation, error))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -91,13 +115,35 @@ pub fn checked_with_input(
     }
 }
 
-fn command(cwd: &Path, args: &[&OsStr]) -> Command {
+fn command(location: Location<'_>, args: &[&OsStr]) -> std::io::Result<Command> {
     let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    match location {
+        Location::Discover(cwd) => {
+            command.arg("-C").arg(cwd);
+        }
+        Location::Registered(worktree) | Location::Hook(worktree) => {
+            worktree.verify()?;
+            if matches!(location, Location::Registered(_)) || hook_ceiling(worktree).is_none() {
+                command
+                    .arg("--git-dir")
+                    .arg(worktree.admin())
+                    .arg("--work-tree=.");
+            }
+            let fd = worktree.directory().fd();
+            // SAFETY: fchdir is async-signal-safe, and the Worktree retains
+            // the descriptor until after this command has spawned.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fchdir(fd) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+        }
+    }
+    command.args(args).env("GIT_TERMINAL_PROMPT", "0");
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -108,10 +154,26 @@ fn command(cwd: &Path, args: &[&OsStr]) -> Command {
         "GIT_PREFIX",
         "GIT_NAMESPACE",
         "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_IMPLICIT_WORK_TREE",
     ] {
         command.env_remove(variable);
     }
-    command
+    if let Location::Hook(worktree) = location {
+        if let Some(parent) = hook_ceiling(worktree) {
+            // Match native worktree add's environment, with discovery bounded
+            // so a missing marker cannot walk into the donor.
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+    }
+    Ok(command)
+}
+
+fn hook_ceiling(worktree: &Worktree) -> Option<&Path> {
+    worktree
+        .root()
+        .parent()
+        .filter(|parent| !os_bytes(parent.as_os_str()).contains(&b':'))
 }
 
 fn synthetic_failure(operation: &'static str, error: std::io::Error) -> GitFailure {
@@ -192,7 +254,7 @@ pub fn common_dir(cwd: &Path) -> Result<PathBuf, GitFailure> {
 
 pub fn index_features(cwd: &Path) -> Result<(bool, bool), GitFailure> {
     let sparse = optional_text(
-        cwd,
+        cwd.into(),
         "git sparse checkout lookup",
         &[
             OsStr::new("config"),
@@ -202,7 +264,7 @@ pub fn index_features(cwd: &Path) -> Result<(bool, bool), GitFailure> {
     )?
     .is_some_and(|value| value == "true");
     let split = optional_text(
-        cwd,
+        cwd.into(),
         "git split index lookup",
         &[OsStr::new("rev-parse"), OsStr::new("--shared-index-path")],
     )?
@@ -211,12 +273,12 @@ pub fn index_features(cwd: &Path) -> Result<(bool, bool), GitFailure> {
 }
 
 fn optional_text(
-    cwd: &Path,
+    cwd: Location<'_>,
     operation: &'static str,
     args: &[&OsStr],
 ) -> Result<Option<String>, GitFailure> {
     let output = command(cwd, args)
-        .output()
+        .and_then(|mut process| process.output())
         .map_err(|error| synthetic_failure(operation, error))?;
     if output.status.success() {
         Ok(Some(
@@ -256,15 +318,16 @@ fn trim_line(bytes: &[u8]) -> OsString {
 pub fn ref_oid(cwd: &Path, reference: &str) -> Result<Option<String>, GitFailure> {
     let expression = format!("{reference}^{{commit}}");
     let output = command(
-        cwd,
+        cwd.into(),
         &[
             OsStr::new("rev-parse"),
             OsStr::new("--verify"),
             OsStr::new("--quiet"),
+            OsStr::new("--end-of-options"),
             OsStr::new(&expression),
         ],
     )
-    .output()
+    .and_then(|mut process| process.output())
     .map_err(|error| synthetic_failure("git ref lookup", error))?;
     if output.status.success() {
         Ok(Some(
@@ -288,6 +351,7 @@ pub fn resolve_commit(cwd: &Path, expression: &str) -> Result<String, GitFailure
         &[
             OsStr::new("rev-parse"),
             OsStr::new("--verify"),
+            OsStr::new("--end-of-options"),
             OsStr::new(&expression),
         ],
     )?;
@@ -301,6 +365,7 @@ pub fn create_ref(cwd: &Path, reference: &str, target: &str) -> Result<(), GitFa
         "git branch creation",
         &[
             OsStr::new("update-ref"),
+            OsStr::new("--no-deref"),
             OsStr::new("-m"),
             OsStr::new("branch: Created from ramiz add"),
             OsStr::new(reference),
@@ -311,7 +376,7 @@ pub fn create_ref(cwd: &Path, reference: &str, target: &str) -> Result<(), GitFa
     Ok(())
 }
 
-pub fn head_oid(cwd: &Path) -> Result<String, GitFailure> {
+pub fn head_oid(cwd: Location<'_>) -> Result<String, GitFailure> {
     let output = checked(
         cwd,
         "git target resolution",
@@ -333,7 +398,7 @@ pub fn has_any_commit(cwd: &Path) -> Result<bool, GitFailure> {
     Ok(!output.stdout.is_empty())
 }
 
-pub fn symbolic_head(cwd: &Path) -> Result<Option<String>, GitFailure> {
+pub fn symbolic_head(cwd: Location<'_>) -> Result<Option<String>, GitFailure> {
     optional_text(
         cwd,
         "git symbolic HEAD lookup",
@@ -345,7 +410,7 @@ pub fn symbolic_head(cwd: &Path) -> Result<Option<String>, GitFailure> {
     )
 }
 
-pub fn git_path(cwd: &Path, name: &str) -> Result<PathBuf, GitFailure> {
+pub fn git_path(cwd: Location<'_>, name: &str) -> Result<PathBuf, GitFailure> {
     let output = checked(
         cwd,
         "git path lookup",
@@ -359,7 +424,7 @@ pub fn git_path(cwd: &Path, name: &str) -> Result<PathBuf, GitFailure> {
     Ok(PathBuf::from(trim_line(&output.stdout)))
 }
 
-pub fn readonly_status(cwd: &Path) -> Result<Vec<u8>, GitFailure> {
+pub fn readonly_status(cwd: Location<'_>) -> Result<Vec<u8>, GitFailure> {
     let mut process = command(
         cwd,
         &[
@@ -368,7 +433,8 @@ pub fn readonly_status(cwd: &Path) -> Result<Vec<u8>, GitFailure> {
             OsStr::new("-z"),
             OsStr::new("--untracked-files=all"),
         ],
-    );
+    )
+    .map_err(|error| synthetic_failure("git read-only status", error))?;
     process.env("GIT_OPTIONAL_LOCKS", "0");
     let output = process
         .output()
@@ -383,7 +449,7 @@ pub fn readonly_status(cwd: &Path) -> Result<Vec<u8>, GitFailure> {
     }
 }
 
-pub fn logical_index(cwd: &Path) -> Result<Vec<u8>, GitFailure> {
+pub fn logical_index(cwd: Location<'_>) -> Result<Vec<u8>, GitFailure> {
     let stages = checked(
         cwd,
         "git staged index inspection",
@@ -406,7 +472,7 @@ pub fn logical_index(cwd: &Path) -> Result<Vec<u8>, GitFailure> {
     Ok(result)
 }
 
-pub fn disable_index_caches(cwd: &Path) -> Result<(), GitFailure> {
+pub fn disable_index_caches(cwd: Location<'_>) -> Result<(), GitFailure> {
     checked(
         cwd,
         "git inherited index normalization",
@@ -419,35 +485,7 @@ pub fn disable_index_caches(cwd: &Path) -> Result<(), GitFailure> {
     Ok(())
 }
 
-pub fn install_index(bytes: &[u8], destination: &Path) -> Result<(), std::io::Error> {
-    let file_name = destination
-        .file_name()
-        .unwrap_or_else(|| OsStr::new("index"));
-    let temporary = destination.with_file_name(format!(
-        ".{}.ramiz-{}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, destination)?;
-        if let Some(parent) = destination.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
-}
-
-pub fn blob(cwd: &Path, oid: &str) -> Result<Vec<u8>, GitFailure> {
+pub fn blob(cwd: Location<'_>, oid: &str) -> Result<Vec<u8>, GitFailure> {
     let output = checked(
         cwd,
         "git blob read",
@@ -464,7 +502,7 @@ pub struct IndexEntry {
     pub path: OsString,
 }
 
-pub fn read_target_index(cwd: &Path, target: &str) -> Result<Vec<IndexEntry>, GitFailure> {
+pub fn read_target_index(cwd: Location<'_>, target: &str) -> Result<Vec<IndexEntry>, GitFailure> {
     checked(
         cwd,
         "git read-tree",
@@ -530,7 +568,10 @@ fn parse_failure(message: &str) -> GitFailure {
     }
 }
 
-pub fn transformed_paths(cwd: &Path, paths: &[OsString]) -> Result<BTreeSet<OsString>, GitFailure> {
+pub fn transformed_paths(
+    cwd: Location<'_>,
+    paths: &[OsString],
+) -> Result<BTreeSet<OsString>, GitFailure> {
     let mut transformed = BTreeSet::new();
     if paths.is_empty() {
         return Ok(transformed);
@@ -540,7 +581,7 @@ pub fn transformed_paths(cwd: &Path, paths: &[OsString]) -> Result<BTreeSet<OsSt
             cwd,
             &[OsStr::new("config"), OsStr::new("--get"), OsStr::new(key)],
         )
-        .output()
+        .and_then(|mut process| process.output())
         .map_err(|error| synthetic_failure("git config lookup", error))?;
         if output.status.success() {
             let value = String::from_utf8_lossy(&output.stdout);
@@ -600,53 +641,69 @@ pub fn transformed_paths(cwd: &Path, paths: &[OsString]) -> Result<BTreeSet<OsSt
     Ok(transformed)
 }
 
-pub fn hash_files(cwd: &Path, paths: &[PathBuf]) -> Result<Vec<String>, HashFilesError> {
-    const MAX_PATHS: usize = 128;
-    const MAX_ARG_BYTES: usize = 60 * 1024;
+pub fn hash_files(cwd: Location<'_>, paths: &[PathBuf]) -> Result<Vec<String>, HashFilesError> {
+    const MAX_PATHS: usize = 1024;
 
     let mut hashes = Vec::with_capacity(paths.len());
-    let mut start = 0;
-    while start < paths.len() {
+    for paths in paths.chunks(MAX_PATHS) {
         if cancellation::requested() {
             return Err(HashFilesError::Cancelled);
         }
-        let mut end = start;
-        let mut arg_bytes = 0;
-        while end < paths.len() && end - start < MAX_PATHS {
-            let path_bytes = os_bytes(paths[end].as_os_str()).len() + 1;
-            if end > start && arg_bytes + path_bytes > MAX_ARG_BYTES {
-                break;
-            }
-            arg_bytes += path_bytes;
-            end += 1;
+        let mut input = Vec::new();
+        for path in paths {
+            append_git_quoted_path(&mut input, os_bytes(path.as_os_str()));
         }
-        let mut args = Vec::with_capacity(end - start + 3);
-        args.push(OsStr::new("hash-object"));
-        args.push(OsStr::new("--no-filters"));
-        args.push(OsStr::new("--"));
-        args.extend(paths[start..end].iter().map(|path| path.as_os_str()));
-        let output = checked(cwd, "git hash-object", &args)?;
-        let batch: Vec<String> = output
+        let output = checked_with_input(
+            cwd,
+            "git hash-object",
+            &[
+                OsStr::new("hash-object"),
+                OsStr::new("--no-filters"),
+                OsStr::new("--stdin-paths"),
+            ],
+            &input,
+        )?;
+        let batch = output
             .stdout
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
+            .strip_suffix(b"\n")
+            .unwrap_or(&output.stdout)
+            .split(|byte| *byte == b'\n');
+        let batch: Vec<String> = batch
             .map(|line| {
                 String::from_utf8_lossy(line)
                     .trim_end_matches('\r')
                     .to_owned()
             })
             .collect();
-        if batch.len() != end - start {
+        if batch.len() != paths.len() {
             return Err(HashFilesError::Git(parse_failure(
                 "git hash-object returned an unexpected hash count",
             )));
         }
         hashes.extend(batch);
-        start = end;
         #[cfg(debug_assertions)]
         hash_batch_test_gate();
     }
     Ok(hashes)
+}
+
+fn append_git_quoted_path(input: &mut Vec<u8>, path: &[u8]) {
+    // Git's line-based --stdin-paths accepts C-style quoted bytes. Octal
+    // escapes preserve newlines, trailing CRs and non-UTF-8 filenames.
+    input.push(b'"');
+    for &byte in path {
+        match byte {
+            b'"' | b'\\' => input.extend_from_slice(&[b'\\', byte]),
+            b' '..=b'~' => input.push(byte),
+            _ => input.extend_from_slice(&[
+                b'\\',
+                b'0' + (byte >> 6),
+                b'0' + ((byte >> 3) & 7),
+                b'0' + (byte & 7),
+            ]),
+        }
+    }
+    input.extend_from_slice(b"\"\n");
 }
 
 #[cfg(debug_assertions)]
@@ -665,7 +722,7 @@ fn hash_batch_test_gate() {
     }
 }
 
-pub fn checkout_paths(cwd: &Path, paths: &[OsString]) -> Result<(), GitFailure> {
+pub fn checkout_paths(cwd: Location<'_>, paths: &[OsString]) -> Result<(), GitFailure> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -688,7 +745,7 @@ pub fn checkout_paths(cwd: &Path, paths: &[OsString]) -> Result<(), GitFailure> 
     Ok(())
 }
 
-pub fn refresh_and_verify_clean(cwd: &Path) -> Result<(), GitFailure> {
+pub fn refresh_and_verify_clean(cwd: Location<'_>) -> Result<(), GitFailure> {
     let output = checked(
         cwd,
         "git worktree verification",
@@ -715,10 +772,10 @@ pub fn refresh_and_verify_clean(cwd: &Path) -> Result<(), GitFailure> {
     }
 }
 
-pub fn run_post_checkout(cwd: &Path, target: &str) -> Result<Output, GitFailure> {
+pub fn run_post_checkout(worktree: &Worktree, target: &str) -> Result<Output, GitFailure> {
     let null_ref = "0".repeat(target.len());
     checked(
-        cwd,
+        Location::Hook(worktree),
         "git post-checkout hook",
         &[
             OsStr::new("hook"),
@@ -734,6 +791,20 @@ pub fn run_post_checkout(cwd: &Path, target: &str) -> Result<Output, GitFailure>
 }
 
 pub fn worktree_registered(cwd: &Path, destination: &Path) -> Result<bool, GitFailure> {
+    let destination = canonical_or_self(destination);
+    Ok(worktree_paths(cwd)?
+        .into_iter()
+        .any(|path| path == destination || canonical_or_self(&path) == destination))
+}
+
+pub fn worktree_has_descendant(cwd: &Path, destination: &Path) -> Result<bool, GitFailure> {
+    Ok(worktree_paths(cwd)?.into_iter().any(|path| {
+        let path = canonical_or_self(&path);
+        path != destination && path.starts_with(destination)
+    }))
+}
+
+fn worktree_paths(cwd: &Path) -> Result<Vec<PathBuf>, GitFailure> {
     let output = checked(
         cwd,
         "git worktree ownership check",
@@ -744,19 +815,12 @@ pub fn worktree_registered(cwd: &Path, destination: &Path) -> Result<bool, GitFa
             OsStr::new("-z"),
         ],
     )?;
-    for field in output.stdout.split(|byte| *byte == 0) {
-        let Some(path) = field.strip_prefix(b"worktree ") else {
-            continue;
-        };
-        #[cfg(unix)]
-        let candidate = PathBuf::from(OsString::from_vec(path.to_vec()));
-        #[cfg(not(unix))]
-        let candidate = PathBuf::from(String::from_utf8_lossy(path).into_owned());
-        if canonical_or_self(&candidate) == canonical_or_self(destination) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree "))
+        .map(|path| PathBuf::from(OsString::from_vec(path.to_vec())))
+        .collect())
 }
 
 pub fn branch_checked_out(cwd: &Path, reference: &str) -> Result<bool, GitFailure> {
@@ -787,6 +851,7 @@ pub fn delete_ref_if(cwd: &Path, reference: &str, expected_oid: &str) -> Result<
         "git branch rollback",
         &[
             OsStr::new("update-ref"),
+            OsStr::new("--no-deref"),
             OsStr::new("-d"),
             OsStr::new(reference),
             OsStr::new(expected_oid),

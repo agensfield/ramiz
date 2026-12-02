@@ -30,6 +30,7 @@ const COMMIT: &str = "0000000000000000000000000000000000000000";
 const TEST_PUBLIC_KEY: &str = include_str!("fixtures/update-test.pub");
 const TEST_SECRET_KEY: &str = include_str!("fixtures/update-test.key");
 const CANDIDATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+const PREVIOUS_VERSION: &str = "1.0.4";
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const HOST: &str = "aarch64-apple-darwin";
@@ -527,7 +528,6 @@ unsafe fn restore_env(name: &str, value: Option<std::ffi::OsString>) {
 #[test]
 #[ignore = "release-only: requires the candidate version to exist on crates.io"]
 fn cargo_release_updates_the_actual_previous_public_release() {
-    const PREVIOUS_VERSION: &str = "1.0.1";
     let root = std::env::temp_dir().join(format!(
         "ramiz-cargo-release-acceptance-{}",
         std::process::id()
@@ -643,7 +643,6 @@ fn cargo_release_updates_the_actual_previous_public_release() {
 #[test]
 #[ignore = "release-only: downloads the previous public GitHub release"]
 fn binstall_release_recognizes_the_actual_previous_public_installation() {
-    const PREVIOUS_VERSION: &str = "1.0.1";
     let root = std::env::temp_dir().join(format!(
         "ramiz-binstall-release-acceptance-{}",
         std::process::id()

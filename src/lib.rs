@@ -1,6 +1,7 @@
 mod add;
 mod cancellation;
 mod cli;
+mod directory;
 mod doctor;
 mod error;
 mod fsclone;
@@ -8,6 +9,7 @@ mod git;
 mod inherit;
 mod output;
 mod update;
+mod worktree;
 
 use std::process::ExitCode;
 

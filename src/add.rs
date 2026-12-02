@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -13,7 +14,10 @@ use std::{
 
 use serde::Serialize;
 
-use crate::{cancellation, cli::AddArgs, error::RamizError, fsclone, git, inherit, output};
+use crate::{
+    cancellation, cli::AddArgs, directory::Directory, error::RamizError, fsclone, git, inherit,
+    output, worktree::Worktree,
+};
 
 #[derive(Serialize)]
 struct AddData {
@@ -182,6 +186,7 @@ fn run_clean(args: AddArgs) -> Result<(), RamizError> {
         branch_ref: prepared.owned_ref.clone(),
         created_oid: prepared.owned_oid.clone(),
         registered: false,
+        worktree: None,
         rollback_enabled: true,
     };
 
@@ -193,9 +198,10 @@ fn run_clean(args: AddArgs) -> Result<(), RamizError> {
         }
         return Err(failure);
     }
-    transaction.registered = true;
+    let worktree = transaction.capture_worktree(&source_common, args.json)?;
+    let target_git = git::Location::Registered(&worktree);
     check_cancelled(args.json, &mut transaction)?;
-    let target = git::head_oid(&destination).map_err(|error| {
+    let target = git::head_oid(target_git).map_err(|error| {
         fail_with_rollback("target_resolution", error, args.json, &mut transaction)
     })?;
     if let Some(expected) = &prepared.expected_target {
@@ -218,28 +224,28 @@ fn run_clean(args: AddArgs) -> Result<(), RamizError> {
         }
     }
 
-    let entries = git::read_target_index(&destination, &target).map_err(|error| {
+    let entries = git::read_target_index(target_git, &target).map_err(|error| {
         fail_with_rollback("index_materialization", error, args.json, &mut transaction)
     })?;
     let (cow_files, git_paths) = materialize_clean_files(
         entries,
         donor.as_deref(),
-        &destination,
+        &worktree,
         backend,
         args.json,
         &mut transaction,
     )?;
 
-    git::checkout_paths(&destination, &git_paths).map_err(|error| {
+    git::checkout_paths(target_git, &git_paths).map_err(|error| {
         fail_with_rollback("checkout_failed", error, args.json, &mut transaction)
     })?;
     check_cancelled(args.json, &mut transaction)?;
-    git::refresh_and_verify_clean(&destination).map_err(|error| {
+    git::refresh_and_verify_clean(target_git).map_err(|error| {
         fail_with_rollback("verification_failed", error, args.json, &mut transaction)
     })?;
 
     transaction.rollback_enabled = false;
-    let hook = match git::run_post_checkout(&destination, &target) {
+    let hook = match git::run_post_checkout(&worktree, &target) {
         Ok(output) => output,
         Err(error) => {
             if !args.json {
@@ -294,7 +300,7 @@ fn run_clean(args: AddArgs) -> Result<(), RamizError> {
 fn materialize_clean_files(
     entries: Vec<git::IndexEntry>,
     donor: Option<&Path>,
-    destination: &Path,
+    worktree: &Worktree,
     backend: Option<fsclone::Backend>,
     json: bool,
     transaction: &mut Transaction,
@@ -303,6 +309,8 @@ fn materialize_clean_files(
         return Ok((0, entries.into_iter().map(|entry| entry.path).collect()));
     };
 
+    let target_git = git::Location::Registered(worktree);
+    let destination = worktree.root();
     let mut git_paths = Vec::new();
     let mut candidates = Vec::new();
     for entry in entries {
@@ -342,38 +350,21 @@ fn materialize_clean_files(
         .iter()
         .map(|candidate| candidate.path.clone())
         .collect();
-    let transformed = git::transformed_paths(destination, &candidate_paths)
+    let transformed = git::transformed_paths(target_git, &candidate_paths)
         .map_err(|error| fail_with_rollback("attribute_lookup", error, json, transaction))?;
-    let mut hash_candidates = Vec::new();
+    let mut clone_candidates = Vec::new();
     for candidate in candidates {
         if transformed.contains(&candidate.path) {
             git_paths.push(candidate.path);
         } else {
-            hash_candidates.push(candidate);
-        }
-    }
-
-    check_cancelled(json, transaction)?;
-    let source_paths: Vec<PathBuf> = hash_candidates
-        .iter()
-        .map(|candidate| candidate.source.clone())
-        .collect();
-    let source_hashes = hash_clean_files(
-        destination,
-        &source_paths,
-        "donor_verification",
-        json,
-        transaction,
-    )?;
-    let mut clone_candidates = Vec::new();
-    for (candidate, source_oid) in hash_candidates.into_iter().zip(source_hashes) {
-        if source_oid == candidate.oid {
             clone_candidates.push(candidate);
-        } else {
-            git_paths.push(candidate.path);
         }
     }
 
+    // The private clone is the snapshot we keep. One raw hash of that
+    // snapshot proves the same bytes that Git expects, even if the donor
+    // changes before the clone. A mismatch is materialized by Git.
+    check_cancelled(json, transaction)?;
     let umask = fsclone::capture_umask();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -387,6 +378,7 @@ fn materialize_clean_files(
             let stop = &stop;
             let candidates = &clone_candidates;
             workers.push(scope.spawn(move || {
+                let mut parent_cache = None;
                 loop {
                     if stop.load(Ordering::Relaxed) || cancellation::requested() {
                         stop.store(true, Ordering::Relaxed);
@@ -402,29 +394,20 @@ fn materialize_clean_files(
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
-                    if let Some(parent) = candidate.target.parent() {
-                        if let Err(error) = fs::create_dir_all(parent) {
+                    let relative = Path::new(&candidate.path);
+                    let parent = relative.parent().expect("index path has a parent");
+                    let name = relative.file_name().expect("index path has a leaf");
+                    let result = target_directory(worktree.directory(), &mut parent_cache, parent)
+                        .and_then(|directory| clone_clean_file(candidate, directory, name, umask));
+                    let outcome = match result {
+                        Ok(true) => CloneOutcome::Retained(index),
+                        Ok(false) => CloneOutcome::Checkout(index),
+                        Err(error) => {
                             stop.store(true, Ordering::Relaxed);
-                            let _ = sender.send(CloneOutcome::Fatal(
-                                index,
-                                format!("create {}: {error}", parent.display()),
-                            ));
-                            break;
+                            CloneOutcome::Fatal(index, format!("{}: {error}", relative.display()))
                         }
-                    }
-                    if fsclone::clone_file(&candidate.source, &candidate.target).is_err()
-                        || fsclone::normalize_clean_file(
-                            &candidate.target,
-                            candidate.executable,
-                            umask,
-                        )
-                        .is_err()
-                    {
-                        let _ = fs::remove_file(&candidate.target);
-                        let _ = sender.send(CloneOutcome::Checkout(index));
-                    } else {
-                        let _ = sender.send(CloneOutcome::Retained(index));
-                    }
+                    };
+                    let _ = sender.send(outcome);
                 }
             }));
         }
@@ -486,7 +469,7 @@ fn materialize_clean_files(
         .map(|index| clone_candidates[*index].target.clone())
         .collect();
     let target_hashes = hash_clean_files(
-        destination,
+        target_git,
         &target_paths,
         "clone_verification",
         json,
@@ -498,21 +481,60 @@ fn materialize_clean_files(
         if cloned_oid == candidate.oid {
             cow_files += 1;
         } else {
-            let _ = fs::remove_file(&candidate.target);
+            let relative = Path::new(&candidate.path);
+            worktree
+                .directory()
+                .descendant(relative.parent().expect("index path has a parent"), false)
+                .and_then(|parent| {
+                    parent.unlink(relative.file_name().expect("index path has a leaf"))
+                })
+                .map_err(|error| io_failure("materialization_cleanup", error, json, transaction))?;
             git_paths.push(candidate.path.clone());
         }
     }
     Ok((cow_files, git_paths))
 }
 
+fn target_directory<'a>(
+    root: &Directory,
+    cache: &'a mut Option<(PathBuf, Directory)>,
+    parent: &Path,
+) -> io::Result<&'a Directory> {
+    if cache.as_ref().is_none_or(|(path, _)| path != parent) {
+        *cache = Some((parent.to_path_buf(), root.descendant(parent, true)?));
+    }
+    Ok(&cache.as_ref().expect("cached parent").1)
+}
+
+fn clone_clean_file(
+    candidate: &CleanCandidate,
+    directory: &Directory,
+    name: &OsStr,
+    umask: u32,
+) -> io::Result<bool> {
+    match fsclone::clone_at(&candidate.source, directory, name) {
+        Ok(cloned) => {
+            match fsclone::normalize_clean_file(&cloned.file, candidate.executable, umask) {
+                Ok(()) => Ok(true),
+                Err(_) => {
+                    directory.unlink(name)?;
+                    Ok(false)
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 fn hash_clean_files(
-    destination: &Path,
+    target_git: git::Location<'_>,
     paths: &[PathBuf],
     failure_code: &'static str,
     json: bool,
     transaction: &mut Transaction,
 ) -> Result<Vec<String>, RamizError> {
-    match git::hash_files(destination, paths) {
+    match git::hash_files(target_git, paths) {
         Ok(hashes) => Ok(hashes),
         Err(git::HashFilesError::Git(error)) => {
             Err(fail_with_rollback(failure_code, error, json, transaction))
@@ -618,6 +640,7 @@ fn run_unborn(args: AddArgs, cwd: PathBuf, repo_root: Option<PathBuf>) -> Result
         command.push(OsString::from("-b"));
         command.push(OsString::from(branch));
     }
+    command.push(OsString::from("--"));
     command.push(destination.as_os_str().to_owned());
     let borrowed: Vec<&OsStr> = command.iter().map(OsString::as_os_str).collect();
     if let Err(error) = git::checked(&cwd, "git unborn worktree add", &borrowed) {
@@ -635,23 +658,21 @@ fn run_unborn(args: AddArgs, cwd: PathBuf, repo_root: Option<PathBuf>) -> Result
         existed_empty,
         branch_ref: None,
         created_oid: None,
-        registered: true,
+        registered: false,
+        worktree: None,
         rollback_enabled: true,
     };
+    let worktree = transaction.capture_worktree(&common, args.json)?;
+    let target_git = git::Location::Registered(&worktree);
     check_cancelled(args.json, &mut transaction)?;
-    let registered = git::worktree_registered(&cwd, &destination).map_err(|error| {
+    let symbolic = git::symbolic_head(target_git).map_err(|error| {
         fail_with_rollback("unborn_verification", error, args.json, &mut transaction)
     })?;
-    let symbolic = git::symbolic_head(&destination).map_err(|error| {
+    let index = worktree.admin().join("index");
+    let status = git::readonly_status(target_git).map_err(|error| {
         fail_with_rollback("unborn_verification", error, args.json, &mut transaction)
     })?;
-    let index = git::git_path(&destination, "index").map_err(|error| {
-        fail_with_rollback("unborn_verification", error, args.json, &mut transaction)
-    })?;
-    let status = git::readonly_status(&destination).map_err(|error| {
-        fail_with_rollback("unborn_verification", error, args.json, &mut transaction)
-    })?;
-    if !registered || symbolic.is_none() || !index.is_file() || !status.is_empty() {
+    if symbolic.is_none() || !index.is_file() || !status.is_empty() {
         return Err(fail_message(
             "unborn_verification_failed",
             "native Git did not leave a valid empty unborn worktree",
@@ -759,10 +780,10 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
         ));
     }
 
-    let donor_head = git::head_oid(&donor)
+    let donor_head = git::head_oid(donor.as_path().into())
         .map_err(|error| git_error("inheritance_unborn_donor", error, args.json))?;
-    let donor_symbolic_head =
-        git::symbolic_head(&donor).map_err(|error| git_error("donor_head", error, args.json))?;
+    let donor_symbolic_head = git::symbolic_head(donor.as_path().into())
+        .map_err(|error| git_error("donor_head", error, args.json))?;
     let intended = intended_target(&cwd, &destination, &args)?;
     if intended != donor_head {
         return Err(RamizError::new(
@@ -772,14 +793,14 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
         ));
     }
 
-    let donor_index_path = git::git_path(&donor, "index")
+    let donor_index_path = git::git_path(donor.as_path().into(), "index")
         .map_err(|error| git_error("donor_index", error, args.json))?;
     let donor_index = fs::read(&donor_index_path)
         .map_err(|error| RamizError::new("donor_index", error.to_string(), args.json))?;
-    let donor_status = git::readonly_status(&donor)
+    let donor_status = git::readonly_status(donor.as_path().into())
         .map_err(|error| git_error("donor_status", error, args.json))?;
-    let donor_logical_index =
-        git::logical_index(&donor).map_err(|error| git_error("donor_index", error, args.json))?;
+    let donor_logical_index = git::logical_index(donor.as_path().into())
+        .map_err(|error| git_error("donor_index", error, args.json))?;
     let donor_filesystem = inherit::snapshot(&donor)
         .map_err(|error| RamizError::new("inheritance_preflight", error, args.json))?;
     let probe_directory = fsclone::existing_directory(&destination)
@@ -804,6 +825,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
         branch_ref: prepared.owned_ref.clone(),
         created_oid: prepared.owned_oid.clone(),
         registered: false,
+        worktree: None,
         rollback_enabled: true,
     };
     if let Err(error) = native_add(&cwd, &destination, &args, prepared.checkout_ref.as_deref()) {
@@ -814,9 +836,10 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
         }
         return Err(failure);
     }
-    transaction.registered = true;
+    let worktree = transaction.capture_worktree(&source_common, args.json)?;
+    let target_git = git::Location::Registered(&worktree);
     check_cancelled(args.json, &mut transaction)?;
-    let target = git::head_oid(&destination).map_err(|error| {
+    let target = git::head_oid(target_git).map_err(|error| {
         fail_with_rollback("target_resolution", error, args.json, &mut transaction)
     })?;
     if target != donor_head {
@@ -828,7 +851,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
         ));
     }
 
-    let target_entries = git::read_target_index(&destination, &target).map_err(|error| {
+    let target_entries = git::read_target_index(target_git, &target).map_err(|error| {
         fail_with_rollback("index_materialization", error, args.json, &mut transaction)
     })?;
     let mut target_symlinks = BTreeSet::new();
@@ -836,7 +859,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
     for entry in target_entries {
         if entry.stage == 0 && entry.mode == 0o120000 {
             let path = PathBuf::from(&entry.path);
-            let data = git::blob(&destination, &entry.oid).map_err(|error| {
+            let data = git::blob(target_git, &entry.oid).map_err(|error| {
                 fail_with_rollback("target_symlink_read", error, args.json, &mut transaction)
             })?;
             target_symlinks.insert(path.clone());
@@ -855,6 +878,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
     let report = inherit::materialize(
         &donor_filesystem,
         &destination,
+        worktree.directory(),
         &target_symlinks,
         args.allow_copy,
         args.allow_donor_links,
@@ -871,10 +895,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
     inheritance_test_gate();
     warnings.extend(report.warnings.iter().cloned());
 
-    let destination_index = git::git_path(&destination, "index").map_err(|error| {
-        fail_with_rollback("destination_index", error, args.json, &mut transaction)
-    })?;
-    git::install_index(&donor_index, &destination_index).map_err(|error| {
+    worktree.install_index(&donor_index).map_err(|error| {
         io_failure(
             "inheritance_index_install",
             error,
@@ -882,7 +903,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
             &mut transaction,
         )
     })?;
-    git::disable_index_caches(&destination).map_err(|error| {
+    git::disable_index_caches(target_git).map_err(|error| {
         fail_with_rollback(
             "inheritance_index_normalization",
             error,
@@ -890,7 +911,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
             &mut transaction,
         )
     })?;
-    materialize_target_symlinks(&destination, &target_link_data).map_err(|error| {
+    materialize_target_symlinks(worktree.directory(), &target_link_data).map_err(|error| {
         io_failure(
             "target_symlink_materialization",
             error,
@@ -898,31 +919,30 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
             &mut transaction,
         )
     })?;
-    inherit::finalize_directories(&donor_filesystem, &destination, &target_symlinks).map_err(
-        |error| {
+    inherit::finalize_directories(&donor_filesystem, worktree.directory(), &target_symlinks)
+        .map_err(|error| {
             fail_message(
                 "inheritance_metadata_failed",
                 error,
                 args.json,
                 &mut transaction,
             )
-        },
-    )?;
+        })?;
 
     inherit::verify_unchanged(&donor_filesystem)
         .map_err(|error| fail_message("donor_changed", error, args.json, &mut transaction))?;
     let donor_index_after = fs::read(&donor_index_path)
         .map_err(|error| io_failure("donor_verification", error, args.json, &mut transaction))?;
-    let donor_status_after = git::readonly_status(&donor).map_err(|error| {
+    let donor_status_after = git::readonly_status(donor.as_path().into()).map_err(|error| {
         fail_with_rollback("donor_verification", error, args.json, &mut transaction)
     })?;
-    let donor_logical_after = git::logical_index(&donor).map_err(|error| {
+    let donor_logical_after = git::logical_index(donor.as_path().into()).map_err(|error| {
         fail_with_rollback("donor_verification", error, args.json, &mut transaction)
     })?;
-    let donor_head_after = git::head_oid(&donor).map_err(|error| {
+    let donor_head_after = git::head_oid(donor.as_path().into()).map_err(|error| {
         fail_with_rollback("donor_verification", error, args.json, &mut transaction)
     })?;
-    let donor_symbolic_after = git::symbolic_head(&donor).map_err(|error| {
+    let donor_symbolic_after = git::symbolic_head(donor.as_path().into()).map_err(|error| {
         fail_with_rollback("donor_verification", error, args.json, &mut transaction)
     })?;
     if donor_index_after != donor_index
@@ -938,7 +958,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
             &mut transaction,
         ));
     }
-    let destination_logical = git::logical_index(&destination).map_err(|error| {
+    let destination_logical = git::logical_index(target_git).map_err(|error| {
         fail_with_rollback(
             "inheritance_verification",
             error,
@@ -946,7 +966,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
             &mut transaction,
         )
     })?;
-    let destination_status = git::readonly_status(&destination).map_err(|error| {
+    let destination_status = git::readonly_status(target_git).map_err(|error| {
         fail_with_rollback(
             "inheritance_verification",
             error,
@@ -965,7 +985,7 @@ fn run_inherit(args: AddArgs) -> Result<(), RamizError> {
     check_cancelled(args.json, &mut transaction)?;
 
     transaction.rollback_enabled = false;
-    let hook = match git::run_post_checkout(&destination, &target) {
+    let hook = match git::run_post_checkout(&worktree, &target) {
         Ok(output) => output,
         Err(error) => {
             if !args.json {
@@ -1072,82 +1092,22 @@ fn intended_target(cwd: &Path, destination: &Path, args: &AddArgs) -> Result<Str
         .map_err(|error| git_error("branch_preflight", error, args.json))?
     {
         Some(oid) => Ok(oid),
-        None => {
-            git::head_oid(cwd).map_err(|error| git_error("target_resolution", error, args.json))
-        }
+        None => git::head_oid(cwd.into())
+            .map_err(|error| git_error("target_resolution", error, args.json)),
     }
 }
 
-#[cfg(unix)]
 fn materialize_target_symlinks(
-    destination: &Path,
+    destination: &Directory,
     links: &BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<(), std::io::Error> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    };
-
+) -> io::Result<()> {
     for (relative, data) in links {
-        let mut directory = fs::File::open(destination)?;
-        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-        for component in parent.components() {
-            let Component::Normal(name) = component else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unsafe target symlink path {}", relative.display()),
-                ));
-            };
-            let name = CString::new(name.as_bytes()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
-            })?;
-            // SAFETY: directory is a live descriptor, name is a valid C string,
-            // and openat retains neither. O_NOFOLLOW prevents ancestor escape.
-            let mut fd = unsafe {
-                libc::openat(
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
-                // SAFETY: the same descriptor-relative path is used, so mkdirat
-                // cannot be redirected through a symlinked ancestor.
-                if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // SAFETY: same invariants as the first openat call.
-                fd = unsafe {
-                    libc::openat(
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-            }
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: fd is newly owned and valid after successful openat.
-            directory = unsafe { fs::File::from(OwnedFd::from_raw_fd(fd)) };
-        }
-        let leaf = relative.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink path has no leaf")
-        })?;
-        let leaf = CString::new(leaf.as_bytes()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
-        })?;
-        let target = CString::new(data.as_slice()).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "symlink target contains NUL",
-            )
-        })?;
-        // SAFETY: both strings and the parent descriptor live through the call;
-        // symlinkat creates only the leaf relative to the no-follow traversal.
-        if unsafe { libc::symlinkat(target.as_ptr(), directory.as_raw_fd(), leaf.as_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        let parent =
+            destination.descendant(relative.parent().unwrap_or_else(|| Path::new("")), true)?;
+        let leaf = relative
+            .file_name()
+            .ok_or_else(|| io::Error::other("symlink path has no leaf"))?;
+        parent.symlink(leaf, data)?;
     }
     Ok(())
 }
@@ -1213,6 +1173,7 @@ fn native_add(
     if args.detach {
         owned.push(OsString::from("--detach"));
     }
+    owned.push(OsString::from("--"));
     owned.push(destination.as_os_str().to_owned());
     if let Some(reference) = checkout_ref {
         owned.push(OsString::from(reference));
@@ -1357,6 +1318,9 @@ fn resolve_destination(cwd: &Path, requested: &Path) -> Result<PathBuf, String> 
     } else {
         cwd.join(requested)
     };
+    if absolute.is_symlink() {
+        return Err("destination is a symbolic link".into());
+    }
     let mut existing = absolute.as_path();
     let mut tail = Vec::new();
     while !existing.exists() {
@@ -1504,39 +1468,29 @@ struct Transaction {
     branch_ref: Option<String>,
     created_oid: Option<String>,
     registered: bool,
+    worktree: Option<Arc<Worktree>>,
     rollback_enabled: bool,
 }
 
 impl Transaction {
+    fn capture_worktree(&mut self, common: &Path, json: bool) -> Result<Arc<Worktree>, RamizError> {
+        self.registered = true;
+        let worktree = Worktree::capture(&self.destination, common)
+            .map_err(|error| io_failure("worktree_ownership", error, json, self))?;
+        let worktree = Arc::new(worktree);
+        self.worktree = Some(Arc::clone(&worktree));
+        Ok(worktree)
+    }
+
     fn rollback(&mut self) -> Option<String> {
         if !self.rollback_enabled {
             return None;
         }
         self.rollback_enabled = false;
         let mut failures = Vec::new();
-        let mut removed = false;
         if self.registered {
-            let result = git::checked(
-                &self.repository,
-                "git worktree rollback",
-                &[
-                    OsStr::new("worktree"),
-                    OsStr::new("remove"),
-                    OsStr::new("--force"),
-                    self.destination.as_os_str(),
-                ],
-            );
-            match result {
-                Ok(_) => removed = true,
-                Err(error) => failures.push(error.to_string()),
-            }
-        }
-        if self.existed_empty && removed && !self.destination.exists() {
-            if let Err(error) = fs::create_dir_all(&self.destination) {
-                failures.push(format!(
-                    "restore empty {}: {error}",
-                    self.destination.display()
-                ));
+            if let Err(error) = self.remove_owned_worktree() {
+                failures.push(error);
             }
         }
         if let (Some(reference), Some(oid)) = (&self.branch_ref, &self.created_oid) {
@@ -1561,6 +1515,21 @@ impl Transaction {
                 self.destination.display()
             ))
         }
+    }
+
+    fn remove_owned_worktree(&self) -> Result<(), String> {
+        let worktree = self
+            .worktree
+            .as_ref()
+            .ok_or("could not prove the worktree registration belongs to this add")?;
+        if git::worktree_has_descendant(&self.repository, &self.destination)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("another worktree is registered inside the destination".to_owned());
+        }
+        worktree
+            .remove(self.existed_empty)
+            .map_err(|error| format!("remove owned worktree: {error}"))
     }
 }
 

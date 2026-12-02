@@ -7,19 +7,21 @@
 //! Compare HEAD/index/Git state again alongside `verify_unchanged` before hooks.
 //! Tracked target symlinks are excluded here: materialize them using Git afterward.
 
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
-    fs::{self, Metadata, OpenOptions},
+    fs::{self, File, Metadata},
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt, symlink},
+        fs::{MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
 
-use crate::fsclone;
+use crate::{directory::Directory, fsclone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -35,7 +37,10 @@ struct Entry {
 
 impl Entry {
     fn read(path: &Path) -> io::Result<Self> {
-        let m = fs::symlink_metadata(path)?;
+        Self::from_metadata(path, &fs::symlink_metadata(path)?)
+    }
+
+    fn from_metadata(path: &Path, m: &Metadata) -> io::Result<Self> {
         Ok(Self {
             dev: m.dev(),
             ino: m.ino(),
@@ -120,15 +125,15 @@ pub fn verify_unchanged(before: &Snapshot) -> Result<(), String> {
 pub fn materialize(
     before: &Snapshot,
     destination: &Path,
+    root: &Directory,
     target_symlinks: &BTreeSet<PathBuf>,
     allow_copy: bool,
     allow_donor_links: bool,
 ) -> Result<Report, String> {
-    let destination = fs::canonicalize(destination).map_err(|e| e.to_string())?;
-    if destination.starts_with(&before.donor) || before.donor.starts_with(&destination) {
+    if destination.starts_with(&before.donor) || before.donor.starts_with(destination) {
         return Err("inheritance destination and donor must be disjoint".into());
     }
-    for item in fs::read_dir(&destination).map_err(|e| e.to_string())? {
+    for item in fs::read_dir(destination).map_err(|e| e.to_string())? {
         if item.map_err(|e| e.to_string())?.file_name() != ".git" {
             return Err("inheritance destination is not empty apart from .git".into());
         }
@@ -144,7 +149,7 @@ pub fn materialize(
             let target = destination.join(relative);
             let resolved = resolve_link_target(
                 target.parent().unwrap().join(raw),
-                &destination,
+                destination,
                 &before.donor,
             )
             .map_err(|e| format!("resolve symlink {}: {e}", relative.display()))?;
@@ -160,66 +165,61 @@ pub fn materialize(
         }
     }
     let mut hardlinks = BTreeMap::<(u64, u64), PathBuf>::new();
+    let mut parent_cache = None;
     for (relative, entry) in &before.entries {
-        if relative.as_os_str().is_empty()
-            || target_symlinks
-                .iter()
-                .any(|link| relative.starts_with(link))
-        {
+        if relative.as_os_str().is_empty() || covered_by_target_symlink(relative, target_symlinks) {
             continue;
         }
         let source = before.donor.join(relative);
-        let target = destination.join(relative);
-        if Entry::read(&source).map_err(|e| e.to_string())? != *entry {
+        let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
+        if Entry::from_metadata(&source, &metadata).map_err(|e| e.to_string())? != *entry {
             return Err(format!(
                 "donor changed before copying {}",
                 relative.display()
             ));
         }
-        match entry.mode as libc::mode_t & libc::S_IFMT {
-            libc::S_IFDIR => {
-                fs::create_dir(&target).map_err(|e| e.to_string())?;
-                preserve_backup_exclusion(&source, &target).map_err(|e| {
-                    format!("preserve backup exclusion on {}: {e}", relative.display())
-                })?;
-            }
-            libc::S_IFREG => {
-                if let Some(first) = hardlinks.get(&(entry.dev, entry.ino)) {
-                    fs::hard_link(first, &target).map_err(|e| e.to_string())?;
-                    report.hardlinks += 1;
-                } else {
-                    match fsclone::clone_file(&source, &target) {
-                        Ok(_) => report.cow_files += 1,
-                        Err(error) if allow_copy => {
-                            // Never overwrite an unexplained partial clone.
-                            let mut output = OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&target)
-                                .map_err(|e| format!("{error}; copy: {e}"))?;
-                            let mut input = fs::File::open(&source).map_err(|e| e.to_string())?;
-                            io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
-                            report.copied_files += 1;
-                            report.warnings.push(format!(
-                                "physical copy {}: sparse layout and extended metadata may differ",
-                                relative.display()
-                            ));
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    hardlinks.insert((entry.dev, entry.ino), target.clone());
-                }
-                let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
-                preserve_metadata(&target, &metadata, false).map_err(|e| e.to_string())?;
-            }
-            libc::S_IFLNK => {
-                symlink(entry.target.as_ref().unwrap(), &target).map_err(|e| e.to_string())?;
-                let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
-                preserve_metadata(&target, &metadata, true).map_err(|e| e.to_string())?;
-                report.symlinks.push(relative.clone());
-            }
-            _ => report.skipped_special.push(relative.clone()),
+        let parent = relative.parent().expect("snapshot path has a parent");
+        let name = relative.file_name().expect("snapshot path has a leaf");
+        if parent_cache
+            .as_ref()
+            .is_none_or(|(path, _)| *path != parent)
+        {
+            parent_cache = Some((
+                parent,
+                root.descendant(parent, false).map_err(|e| e.to_string())?,
+            ));
         }
+        let directory = &parent_cache.as_ref().expect("cached parent").1;
+        let result = match entry.mode as libc::mode_t & libc::S_IFMT {
+            libc::S_IFDIR => (|| {
+                directory.mkdir(name)?;
+                let child = directory.descendant(Path::new(name), false)?;
+                preserve_backup_exclusion(&source, &child)
+            })(),
+            libc::S_IFREG => inherit_regular(
+                root,
+                directory,
+                name,
+                &source,
+                relative,
+                &metadata,
+                &mut hardlinks,
+                allow_copy,
+                &mut report,
+            ),
+            libc::S_IFLNK => (|| {
+                let link = entry.target.as_ref().expect("snapshot link has a target");
+                directory.symlink(name, link.as_os_str().as_bytes())?;
+                directory.set_link_times(name, &timestamps(&metadata))?;
+                report.symlinks.push(relative.to_path_buf());
+                Ok(())
+            })(),
+            _ => {
+                report.skipped_special.push(relative.to_path_buf());
+                Ok(())
+            }
+        };
+        result.map_err(|e| format!("inherit {}: {e}", relative.display()))?;
     }
     report.warnings.push(
         "directory/symlink ACLs and xattrs are not copied except macOS directory backup exclusions; platform metadata may differ".into(),
@@ -228,8 +228,60 @@ pub fn materialize(
     report
         .warnings
         .push("FICLONE preserves data extents only; file ACLs and xattrs are not copied".into());
-    verify_unchanged(before)?;
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inherit_regular(
+    root: &Directory,
+    directory: &Directory,
+    name: &std::ffi::OsStr,
+    source: &Path,
+    relative: &Path,
+    metadata: &Metadata,
+    hardlinks: &mut BTreeMap<(u64, u64), PathBuf>,
+    allow_copy: bool,
+    report: &mut Report,
+) -> io::Result<()> {
+    let identity = (metadata.dev(), metadata.ino());
+    if let Some(first) = hardlinks.get(&identity) {
+        let original_parent =
+            root.descendant(first.parent().expect("snapshot path has a parent"), false)?;
+        directory.hardlink(
+            name,
+            &original_parent,
+            first.file_name().expect("snapshot path has a leaf"),
+        )?;
+        report.hardlinks += 1;
+        return Ok(());
+    }
+    match fsclone::clone_at(source, directory, name) {
+        Ok(cloned) => {
+            preserve_metadata(&cloned.file, metadata, cloned.metadata.as_ref())?;
+            report.cow_files += 1;
+        }
+        Err(error) if allow_copy => {
+            let mut output = directory
+                .open_at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+                .map_err(|copy| io::Error::other(format!("{error}; copy: {copy}")))?;
+            io::copy(&mut fsclone::open_source(source)?, &mut output)?;
+            report.copied_files += 1;
+            report.warnings.push(format!(
+                "physical copy {}: sparse layout and extended metadata may differ",
+                relative.display()
+            ));
+            preserve_metadata(&output, metadata, None)?;
+        }
+        Err(error) => return Err(error),
+    }
+    if metadata.nlink() > 1 {
+        hardlinks.insert(identity, relative.to_path_buf());
+    }
+    Ok(())
+}
+
+fn covered_by_target_symlink(path: &Path, links: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors().any(|prefix| links.contains(prefix))
 }
 
 /// Finalize directories only after the caller has materialized target-owned
@@ -237,29 +289,59 @@ pub fn materialize(
 /// letting later entry creation disturb them.
 pub fn finalize_directories(
     before: &Snapshot,
-    destination: &Path,
+    destination: &Directory,
     target_symlinks: &BTreeSet<PathBuf>,
 ) -> Result<(), String> {
     for (relative, entry) in before.entries.iter().rev() {
         if entry.mode as libc::mode_t & libc::S_IFMT == libc::S_IFDIR
-            && !target_symlinks
-                .iter()
-                .any(|link| relative.starts_with(link))
+            && !covered_by_target_symlink(relative, target_symlinks)
         {
             let metadata =
                 fs::symlink_metadata(before.donor.join(relative)).map_err(|e| e.to_string())?;
-            preserve_metadata(&destination.join(relative), &metadata, false)
+            let directory = destination
+                .descendant(relative, false)
                 .map_err(|e| e.to_string())?;
+            preserve_metadata(directory.file(), &metadata, None).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-fn preserve_metadata(target: &Path, metadata: &Metadata, link: bool) -> io::Result<()> {
-    if !link {
-        fs::set_permissions(target, fs::Permissions::from_mode(metadata.mode() & 0o1777))?;
+fn preserve_metadata(
+    target: &File,
+    source: &Metadata,
+    cloned: Option<&Metadata>,
+) -> io::Result<()> {
+    let mode = source.mode() & 0o1777;
+    if cloned.is_none_or(|current| current.mode() & 0o7777 != mode) {
+        target.set_permissions(fs::Permissions::from_mode(mode))?;
     }
-    let times = [
+    // APFS copies both timestamps. The metadata used to validate the opened
+    // clone also tells us whether it needs a write.
+    if cloned.is_some_and(|current| {
+        (
+            current.atime(),
+            current.atime_nsec(),
+            current.mtime(),
+            current.mtime_nsec(),
+        ) == (
+            source.atime(),
+            source.atime_nsec(),
+            source.mtime(),
+            source.mtime_nsec(),
+        )
+    }) {
+        return Ok(());
+    }
+    let times = timestamps(source);
+    // SAFETY: the descriptor and two-element timestamp array are live.
+    crate::directory::syscall(unsafe {
+        libc::futimens(std::os::fd::AsRawFd::as_raw_fd(target), times.as_ptr())
+    })
+}
+
+fn timestamps(metadata: &Metadata) -> [libc::timespec; 2] {
+    [
         libc::timespec {
             tv_sec: metadata.atime(),
             tv_nsec: metadata.atime_nsec() as _,
@@ -268,21 +350,7 @@ fn preserve_metadata(target: &Path, metadata: &Metadata, link: bool) -> io::Resu
             tv_sec: metadata.mtime(),
             tv_nsec: metadata.mtime_nsec() as _,
         },
-    ];
-    let path = CString::new(target.as_os_str().as_bytes())?;
-    // SAFETY: path and the two-element times array remain valid for this call.
-    if unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    ]
 }
 
 // Canonicalize existing prefixes, retaining dangling suffixes. Resolves each
@@ -334,10 +402,9 @@ fn resolve_link_target(path: PathBuf, destination: &Path, donor: &Path) -> io::R
 // Preserve existing backup intent before materializing descendants. This is
 // metadata propagation only: Ramiz never decides which folders are disposable.
 #[cfg(target_os = "macos")]
-fn preserve_backup_exclusion(source: &Path, target: &Path) -> io::Result<()> {
+fn preserve_backup_exclusion(source: &Path, target: &Directory) -> io::Result<()> {
     let name = c"com.apple.metadata:com_apple_backup_excludeItem";
     let source = CString::new(source.as_os_str().as_bytes())?;
-    let target = CString::new(target.as_os_str().as_bytes())?;
     // SAFETY: strings/buffers remain alive; NOFOLLOW prevents symlink traversal.
     let size = unsafe {
         libc::getxattr(
@@ -374,13 +441,13 @@ fn preserve_backup_exclusion(source: &Path, target: &Path) -> io::Result<()> {
         ));
     }
     if unsafe {
-        libc::setxattr(
-            target.as_ptr(),
+        libc::fsetxattr(
+            target.fd(),
             name.as_ptr(),
             value.as_ptr().cast(),
             value.len(),
             0,
-            libc::XATTR_NOFOLLOW,
+            0,
         )
     } != 0
     {
@@ -390,6 +457,6 @@ fn preserve_backup_exclusion(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn preserve_backup_exclusion(_source: &Path, _target: &Path) -> io::Result<()> {
+fn preserve_backup_exclusion(_source: &Path, _target: &Directory) -> io::Result<()> {
     Ok(())
 }
