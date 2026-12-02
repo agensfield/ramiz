@@ -86,9 +86,12 @@ git worktree prune
 
 Ramiz validates branch intent, destination ownership, donor identity, Git index
 features, filesystem capability, and target equality before materialization.
-Before `post-checkout` begins, failures remove only worktree and branch state
-that Ramiz can prove it owns. A failing hook preserves the completed worktree
-and returns a structured error.
+Wait for `ramiz add` to finish before editing the new worktree. A concurrent
+write can fail verification. Before `post-checkout` begins, Ramiz confines
+writes to the newly registered worktree and rolls back only directories and
+branch state it can still identify as its own. If ownership changes, Ramiz
+reports the cleanup problem for manual inspection. A failing hook preserves
+the completed worktree and returns a structured error.
 
 Complete inheritance detects ordinary donor changes around creation, but does
 not claim a transactional snapshot against hostile or undetectable concurrent

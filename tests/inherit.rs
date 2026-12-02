@@ -1,3 +1,6 @@
+#[path = "../src/directory.rs"]
+#[allow(dead_code)]
+mod directory;
 #[path = "../src/fsclone.rs"]
 #[allow(dead_code)]
 mod fsclone;
@@ -39,6 +42,7 @@ fn inherits_internal_hardlinks_and_isolates_donor() {
     let f = Fixture::new();
     let donor = f.0.join("donor");
     let destination = f.0.join("destination");
+    let root = directory::Directory::open(&destination).unwrap();
     fs::write(donor.join("a"), b"original").unwrap();
     fs::set_permissions(donor.join("a"), fs::Permissions::from_mode(0o6755)).unwrap();
     fs::hard_link(donor.join("a"), donor.join("b")).unwrap();
@@ -46,9 +50,16 @@ fn inherits_internal_hardlinks_and_isolates_donor() {
     fs::write(donor.join(".git"), b"excluded").unwrap();
     let snapshot = inherit::snapshot(&donor).unwrap();
     let target_symlinks = BTreeSet::new();
-    let report =
-        inherit::materialize(&snapshot, &destination, &target_symlinks, true, false).unwrap();
-    inherit::finalize_directories(&snapshot, &destination, &target_symlinks).unwrap();
+    let report = inherit::materialize(
+        &snapshot,
+        &destination,
+        &root,
+        &target_symlinks,
+        true,
+        false,
+    )
+    .unwrap();
+    inherit::finalize_directories(&snapshot, &root, &target_symlinks).unwrap();
     assert_eq!(report.hardlinks, 1);
     assert_eq!(
         fs::metadata(destination.join("a")).unwrap().ino(),
@@ -80,6 +91,7 @@ fn rejects_nested_repository_and_indirect_donor_link_before_copy() {
     let f = Fixture::new();
     let donor = f.0.join("donor");
     let destination = f.0.join("destination");
+    let root = directory::Directory::open(&destination).unwrap();
     fs::create_dir(donor.join("nested")).unwrap();
     fs::write(donor.join("nested/.git"), b"gitdir: elsewhere").unwrap();
     assert!(
@@ -91,8 +103,15 @@ fn rejects_nested_repository_and_indirect_donor_link_before_copy() {
     symlink(&donor, donor.join("bridge")).unwrap();
     symlink("bridge/missing", donor.join("indirect")).unwrap();
     let snapshot = inherit::snapshot(&donor).unwrap();
-    let error =
-        inherit::materialize(&snapshot, &destination, &BTreeSet::new(), true, false).unwrap_err();
+    let error = inherit::materialize(
+        &snapshot,
+        &destination,
+        &root,
+        &BTreeSet::new(),
+        true,
+        false,
+    )
+    .unwrap_err();
     assert!(error.contains("points into donor"));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
 }
@@ -104,6 +123,7 @@ fn preserves_existing_directory_backup_marker_without_inventing_policy() {
     let fixture = Fixture::new();
     let donor = fixture.0.join("donor");
     let destination = fixture.0.join("destination");
+    let root = directory::Directory::open(&destination).unwrap();
     fs::create_dir(donor.join("marked")).unwrap();
     fs::create_dir(donor.join("ordinary")).unwrap();
     fs::write(donor.join("marked/file"), b"unique data").unwrap();
@@ -124,7 +144,15 @@ fn preserves_existing_directory_backup_marker_without_inventing_policy() {
         0
     );
     let snapshot = inherit::snapshot(&donor).unwrap();
-    inherit::materialize(&snapshot, &destination, &BTreeSet::new(), true, false).unwrap();
+    inherit::materialize(
+        &snapshot,
+        &destination,
+        &root,
+        &BTreeSet::new(),
+        true,
+        false,
+    )
+    .unwrap();
     inherit::verify_unchanged(&snapshot).unwrap();
     let target = CString::new(destination.join("marked").as_os_str().as_bytes()).unwrap();
     let mut output = [0u8; 64];

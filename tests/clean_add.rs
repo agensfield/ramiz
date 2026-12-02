@@ -219,6 +219,7 @@ fn required_filter_failure_rolls_back_owned_worktree_and_branch() {
     git(&repo, &["commit", "-qm", "initial"]);
 
     let destination = fixture.path().join("worktree");
+    fs::create_dir(&destination).unwrap();
     let output = ramiz(
         &repo,
         &[
@@ -234,7 +235,8 @@ fn required_filter_failure_rolls_back_owned_worktree_and_branch() {
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["command"], "add");
     assert_eq!(envelope["error"]["code"], "checkout_failed");
-    assert!(!destination.exists());
+    assert!(destination.is_dir());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
     let branch = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -770,14 +772,14 @@ fn interrupt_drains_clean_workers_before_rollback() {
 
 #[test]
 #[cfg(debug_assertions)]
-fn interrupt_between_hash_batches_rolls_back_before_workers_and_hook() {
+fn interrupt_during_clone_verification_rolls_back_before_hook() {
     let fixture = Fixture::new("hash-interrupt");
     let repo = init_repo(fixture.path());
     if !cow_available(&repo) {
         return;
     }
-    for index in 0..256 {
-        fs::write(repo.join(format!("file-{index:03}")), "content\n").unwrap();
+    for index in 0..1050 {
+        fs::write(repo.join(format!("file-{index:04}")), "content\n").unwrap();
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "initial"]);
@@ -1033,4 +1035,166 @@ fn non_utf8_tracked_paths_survive_clean_materialization() {
     );
     assert_eq!(fs::read(destination.join(name)).unwrap(), b"content\n");
     assert_eq!(git_text(&destination, &["status", "--porcelain=v1"]), "");
+}
+
+fn at_target_read_tree(repo: &Path, fixture: &Path, script: &str) -> Output {
+    let git_path = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real_git = String::from_utf8(git_path.stdout).unwrap();
+    let shim = fixture.join("git");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in\n *' read-tree '*) {script} ;;\nesac\nexec \"$REAL_GIT\" \"$@\"\n"
+    );
+    fs::write(&shim, script).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    ramiz_command(
+        repo,
+        &[
+            "add",
+            "--json",
+            "-b",
+            "new",
+            ".worktrees/new",
+            "origin/main",
+        ],
+    )
+    .env("PATH", path)
+    .env("REAL_GIT", real_git.trim())
+    .env("DONOR", repo)
+    .env("TARGET", repo.join(".worktrees/new"))
+    .output()
+    .unwrap()
+}
+
+fn rollback_fixture(root: &Path) -> PathBuf {
+    let repo = init_repo(root);
+    fs::create_dir(repo.join("nested")).unwrap();
+    fs::write(repo.join("nested/tracked"), "tracked\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "initial"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo
+}
+
+#[test]
+fn concurrent_target_writes_fail_verification_and_roll_back_only_target() {
+    let fixture = Fixture::new("raced-target");
+    let repo = rollback_fixture(fixture.path());
+    let donor_index = fs::read(repo.join(".git/index")).unwrap();
+    let output = at_target_read_tree(
+        &repo,
+        fixture.path(),
+        r#"printf one > "$TARGET/early-one" && printf two > "$TARGET/early-two" || exit 1"#,
+    );
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "verification_failed", "{error}");
+    assert!(error["error"].get("cleanup").is_none(), "{error}");
+    assert!(!output.status.success());
+    assert!(git(&repo, &["branch", "--list", "new"]).stdout.is_empty());
+    assert!(!repo.join(".worktrees/new").exists());
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), donor_index);
+    assert_eq!(fs::read(repo.join("nested/tracked")).unwrap(), b"tracked\n");
+}
+
+#[test]
+fn missing_nested_gitfile_cannot_redirect_read_tree_to_donor_index() {
+    let fixture = Fixture::new("raced-gitfile");
+    let repo = rollback_fixture(fixture.path());
+    fs::write(repo.join("uncommitted"), "must stay staged\n").unwrap();
+    git(&repo, &["add", "uncommitted"]);
+    let donor_index = fs::read(repo.join(".git/index")).unwrap();
+    let output = at_target_read_tree(
+        &repo,
+        fixture.path(),
+        r#"mv "$TARGET/.git" "$TARGET/gitfile-moved" || exit 1"#,
+    );
+    assert!(!output.status.success());
+    assert!(!repo.join(".worktrees/new").exists());
+    assert!(
+        fs::read(repo.join(".git/index")).unwrap() == donor_index,
+        "destination plumbing changed the donor's index"
+    );
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]).stdout,
+        b"uncommitted\n"
+    );
+}
+
+#[test]
+fn a_concurrent_target_symlink_cannot_unlink_donor_files() {
+    let fixture = Fixture::new("raced-ancestor");
+    let repo = rollback_fixture(fixture.path());
+    if !cow_available(&repo) {
+        return;
+    }
+    let donor_index = fs::read(repo.join(".git/index")).unwrap();
+    let output = at_target_read_tree(
+        &repo,
+        fixture.path(),
+        r#"ln -s "$DONOR/nested" "$TARGET/nested" || exit 1"#,
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read(repo.join("nested/tracked")).expect("donor file disappeared"),
+        b"tracked\n"
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), donor_index);
+    assert!(!repo.join(".worktrees/new").exists());
+}
+
+#[test]
+fn replaced_target_root_is_preserved_and_cannot_redirect_worktree_writes() {
+    let fixture = Fixture::new("replaced-root");
+    let repo = rollback_fixture(fixture.path());
+    let donor_index = fs::read(repo.join(".git/index")).unwrap();
+    let output = at_target_read_tree(
+        &repo,
+        fixture.path(),
+        r#"mv "$TARGET" "$TARGET-old" && ln -s "$DONOR" "$TARGET" || exit 1"#,
+    );
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(error["error"]["cleanup"].is_string(), "{error}");
+    assert!(repo.join(".worktrees/new").is_symlink());
+    assert!(repo.join(".worktrees/new-old/.git").is_file());
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), donor_index);
+    assert_eq!(fs::read(repo.join("nested/tracked")).unwrap(), b"tracked\n");
+}
+
+#[test]
+fn clean_clone_hashes_quoted_git_paths_losslessly() {
+    let fixture = Fixture::new("quoted-paths");
+    let repo = init_repo(fixture.path());
+    if !cow_available(&repo) {
+        return;
+    }
+    for name in ["a\nb", "a\r", "a\\b", "a\"b"] {
+        fs::write(repo.join(name), name).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "quoted filenames"]);
+    let output = ramiz(
+        &repo,
+        &["add", "--json", "--require-cow", "--detach", "target"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["cow_files"], 4, "{result}");
+    for name in ["a\nb", "a\r", "a\\b", "a\"b"] {
+        assert_eq!(
+            fs::read(repo.join("target").join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
 }
